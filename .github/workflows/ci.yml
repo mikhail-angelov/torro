@@ -1,0 +1,140 @@
+name: CI and releases
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 1.26.x
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go test -tags=e2e ./...
+      - if: runner.os == 'macOS'
+        run: make mac-app
+      - if: startsWith(github.ref, 'refs/tags/v')
+        name: Package release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(go env GOOS)-$(go env GOARCH)"
+          mkdir -p release
+          go build -trimpath -o "$RUNNER_TEMP/torro" ./cmd/torro
+          install -m 644 LICENSE "$RUNNER_TEMP/LICENSE"
+          tar -czf "release/torro-${target}.tar.gz" -C "$RUNNER_TEMP" torro LICENSE
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            ditto -c -k --sequesterRsrc --keepParent Torro.app "release/Torro-${target}.zip"
+          fi
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.runner }}
+          path: release/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release
+          merge-multiple: true
+      - name: Publish GitHub release
+        working-directory: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" *.tar.gz *.zip SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+
+  publish-homebrew:
+    needs: release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check Homebrew tap credentials
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::error::Set HOMEBREW_TAP_TOKEN to publish the Torro cask to mikhail-angelov/homebrew-tap."
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          repository: mikhail-angelov/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Publish the Torro cask
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          version=${GITHUB_REF_NAME#v}
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version: $GITHUB_REF_NAME"
+            exit 1
+          fi
+          arm64=$(awk '$2 == "Torro-darwin-arm64.zip" { print $1 }' "$RUNNER_TEMP/SHA256SUMS")
+          amd64=$(awk '$2 == "Torro-darwin-amd64.zip" { print $1 }' "$RUNNER_TEMP/SHA256SUMS")
+          if [[ ! $arm64 =~ ^[0-9a-f]{64}$ || ! $amd64 =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::SHA256SUMS must contain one checksum for each macOS archive."
+            exit 1
+          fi
+          mkdir -p tap/Casks
+          cat > tap/Casks/torro.rb <<CASK
+          cask "torro" do
+            arch arm: "arm64", intel: "amd64"
+
+            version "$version"
+            sha256 arm:   "$arm64",
+                   intel: "$amd64"
+
+            url "https://github.com/mikhail-angelov/torro/releases/download/v#{version}/Torro-darwin-#{arch}.zip"
+            name "Torro"
+            desc "Terminal BitTorrent client"
+            homepage "https://github.com/mikhail-angelov/torro"
+
+            depends_on macos: :monterey
+
+            app "Torro.app"
+            binary "#{appdir}/Torro.app/Contents/Resources/torro"
+          end
+          CASK
+          ruby -c tap/Casks/torro.rb
+          git -C tap config user.name "github-actions[bot]"
+          git -C tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C tap add Casks/torro.rb
+          if git -C tap diff --cached --quiet; then
+            exit 0
+          fi
+          git -C tap commit -m "torro $version"
+          git -C tap pull --rebase
+          git -C tap push
