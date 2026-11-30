@@ -1,2 +1,6 @@
-/Torro.app/
-/torro
+node_modules/
+.build/
+build/
+dist/
+executables/
+.DS_Store

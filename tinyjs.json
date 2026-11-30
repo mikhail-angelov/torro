@@ -1,0 +1,12 @@
+{
+  "name": "torro",
+  "title": "Torro",
+  "id": "app.torro.client",
+  "version": "0.2.0",
+  "minTinyjsVersion": "0.67.0",
+  "size": "1120x720",
+  "minSize": "760x500",
+  "fileExtensions": ["torrent"],
+  "urlScheme": "magnet",
+  "frontend": { "dir": "build/frontend", "build": "bun run build:frontend", "dist": "build/frontend" }
+}

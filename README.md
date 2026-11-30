@@ -1,68 +1,47 @@
 # Torro
 
-Torro is a local BitTorrent client for macOS and Linux. It runs in your terminal, accepts magnet links and `.torrent` files, and resumes downloads when you reopen it. On macOS, you can also open `.torrent` files from Finder.
-
-![Torro's startup screen with the alice.txt test torrent](assets/torro.png)
+Torro is a desktop BitTorrent client for macOS and Linux. It downloads and seeds BitTorrent v1 torrents from `.torrent` files and magnet links. The window shows transfer speeds, progress, peer counts, tracker statistics and estimated time remaining.
 
 ## Install
 
-### Homebrew on macOS
-
-These commands install Torro on Apple Silicon and Intel Macs after the first release is published to the shared tap.
+### macOS
 
 ```sh
 brew install --cask mikhail-angelov/tap/torro
 open -a Torro
 ```
 
-Homebrew installs `Torro.app` and makes the `torro` command available. The app opens Torro in Terminal. The build is ad hoc signed, so macOS may ask you to confirm the first launch.
+The desktop release will replace the terminal release in the same cask. You can also download the ZIP for your Mac from [GitHub Releases](https://github.com/mikhail-angelov/torro/releases) and move Torro to Applications. To set it as the handler for torrent files, select a `.torrent` in Finder, press **⌘I**, choose **Torro** under **Open with**, then click **Change All…**.
 
-To open `.torrent` files by double-clicking, select one in Finder, press `⌘I`, choose Torro under **Open with**, then click **Change All…**.
+### Linux
 
-### Release downloads
+Extract the archive for your architecture from [GitHub Releases](https://github.com/mikhail-angelov/torro/releases) and run `./torro` from the extracted directory. Keep the files in that directory together. The app requires WebKitGTK 4.1 and GTK 3.
 
-Download `torro-linux-amd64.tar.gz` or `torro-linux-arm64.tar.gz` from [Releases](https://github.com/mikhail-angelov/torro/releases) on Linux. Extract the archive and place the included `torro` executable on your `PATH`.
+## Use Torro
 
-Releases also include macOS app and CLI archives. Use `SHA256SUMS` to verify downloads.
+1. Select **Add torrent**, choose a `.torrent` file or paste a BitTorrent v1 magnet link.
+2. Confirm the download folder. Set the default in **Settings**.
+3. Use the actions in a transfer row to see its data path and tracker statistics, pause or resume it, or remove it from the list. Removing a transfer keeps the files on disk.
 
-## Get started
+From a shell, `torro "./example.torrent"` opens or reuses the desktop window and exits after receiving the add result. The macOS cask installs that command. In an extracted Linux package, use `./executables/torro-engine "./example.torrent"` for the same behavior. Closing Torro stops transfers. The app verifies the existing files and resumes active transfers on the next launch. A paused transfer stays paused.
 
-Run `torro` and press `a`. Paste a magnet link or enter a path to a `.torrent` file, then press `Enter`. Downloads go to `~/Downloads/torro` by default. You can choose a folder for each torrent in the add form or change the default with `s`.
+The default download folder is `~/Downloads/torro`. The desktop session and diagnostic log are stored in `~/.torro/desktop-session.json` and `~/.torro/desktop.log`.
 
-You can also pass a source from the shell. When Torro is already running, the command adds it to the current session.
+## Build
 
-```sh
-torro './torrent with spaces.torrent'
-torro 'magnet:?xt=urn:btih:…'
-```
-
-| Key | Action |
-|---|---|
-| `↑` / `↓` | Select a torrent |
-| `a` | Add a torrent |
-| `Enter` | View the data path and connection details |
-| `Space` | Pause or resume |
-| `d` | Remove a torrent from the list and keep its files |
-| `s` | Change the default download folder |
-| `?` | Show information about Torro |
-| `q` / `Ctrl+C` | Quit and save the session |
-
-Torro supports BitTorrent v1. Settings and session data are stored in `~/.torro/`. The torrent engine writes its log to `~/.torro/rain.log`.
-
-## Build from source
-
-You need Go 1.26.
+Install [Bun](https://bun.com/) 1.4.2 and [Tiny.js](https://tinyjs.app/) 0.67.0. On macOS, Tiny.js requires macOS 15 or later. On Linux, install GTK 3 and WebKitGTK 4.1.
 
 ```sh
-go build -o torro ./cmd/torro
-./torro
+bun install --frozen-lockfile --ignore-scripts
+bun run check
+bun run test
+bun run build
 ```
 
-On macOS, install the Xcode Command Line Tools and run `make mac-app` to build `Torro.app`.
+Open `dist/Torro.app` on macOS or run `dist/torro` on Linux. `bun run dev` runs the window from the checkout. Users of the packaged app do not need Bun or Tiny.js installed.
 
-`go test ./...` runs the unit and integration tests. `go test -tags=e2e ./...` also runs end-to-end scenarios with a local tracker and peer.
-
+Torro uses Tiny.js and Preact for the window. The TypeScript engine runs in a separate bundled Bun process with WebTorrent. It handles multiple TCP peers concurrently and supports HTTP(S)/UDP trackers and DHT.
 
 ## License
 
-Torro's source code is available under the [MIT License](LICENSE).
+Torro is maintained by Mikhail Angelov and distributed under the [MIT License](LICENSE).

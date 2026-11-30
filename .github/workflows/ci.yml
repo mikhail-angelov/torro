@@ -14,33 +14,58 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    env:
-      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v6
+      - uses: oven-sh/setup-bun@v2
         with:
-          go-version: 1.26.x
-      - run: go build ./...
-      - run: go vet ./...
-      - run: go test ./...
-      - run: go test -tags=e2e ./...
+          bun-version: 1.4.2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Install Tiny.js 0.67.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS) os=macos ;;
+            Linux) os=linux ;;
+          esac
+          archive="tinyjs-$os-$(uname -m | sed 's/aarch64/arm64/').tar.gz"
+          base="https://github.com/tarwin/tinyjsapp/releases/download/v0.67.0"
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$archive"
+          curl -fsSLO "$base/checksums.txt"
+          awk -v file="$archive" '$2 == file { print }' checksums.txt | shasum -a 256 -c
+          mkdir tinyjs-sdk
+          tar -xzf "$archive" -C tinyjs-sdk
+          tinyjs=$(find "$RUNNER_TEMP/tinyjs-sdk" -type f -name tinyjs -print -quit)
+          test -n "$tinyjs"
+          dirname "$tinyjs" >> "$GITHUB_PATH"
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run check
+      - run: bun run test
+      - run: bun run build
       - if: runner.os == 'macOS'
-        run: make mac-app
+        run: codesign --verify --deep --strict dist/Torro.app
       - if: startsWith(github.ref, 'refs/tags/v')
         name: Package release files
         shell: bash
         run: |
           set -euo pipefail
-          target="$(go env GOOS)-$(go env GOARCH)"
+          case "$(uname -m)" in
+            arm64|aarch64) arch=arm64 ;;
+            x86_64) arch=amd64 ;;
+          esac
           mkdir -p release
-          go build -trimpath -o "$RUNNER_TEMP/torro" ./cmd/torro
-          install -m 644 LICENSE "$RUNNER_TEMP/LICENSE"
-          tar -czf "release/torro-${target}.tar.gz" -C "$RUNNER_TEMP" torro LICENSE
           if [[ "$RUNNER_OS" == macOS ]]; then
-            ditto -c -k --sequesterRsrc --keepParent Torro.app "release/Torro-${target}.zip"
+            ditto -c -k --sequesterRsrc --keepParent dist/Torro.app "release/Torro-darwin-$arch.zip"
+          else
+            package="torro-linux-$arch"
+            mkdir "$RUNNER_TEMP/$package"
+            cp -R dist/. "$RUNNER_TEMP/$package/"
+            cp LICENSE "$RUNNER_TEMP/$package/"
+            tar -czf "release/$package.tar.gz" -C "$RUNNER_TEMP" "$package"
           fi
       - if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
@@ -119,13 +144,13 @@ jobs:
 
             url "https://github.com/mikhail-angelov/torro/releases/download/v#{version}/Torro-darwin-#{arch}.zip"
             name "Torro"
-            desc "Terminal BitTorrent client"
+            desc "Desktop BitTorrent client"
             homepage "https://github.com/mikhail-angelov/torro"
 
-            depends_on macos: :monterey
+            depends_on macos: :sequoia
 
             app "Torro.app"
-            binary "#{appdir}/Torro.app/Contents/Resources/torro"
+            binary "#{appdir}/Torro.app/Contents/Helpers/torro-engine", target: "torro"
           end
           CASK
           ruby -c tap/Casks/torro.rb
