@@ -2,6 +2,8 @@
 
 Torro is a desktop BitTorrent client for macOS and Linux. It downloads and seeds BitTorrent v1 torrents from `.torrent` files and magnet links. The window shows transfer speeds, progress, peer counts, tracker statistics and estimated time remaining.
 
+![Torro on macOS showing one completed transfer, alice.txt, paused at 100%](docs/screenshot.png)
+
 ## Install
 
 ### macOS
