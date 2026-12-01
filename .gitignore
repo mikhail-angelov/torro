@@ -4,3 +4,4 @@ build/
 dist/
 executables/
 .DS_Store
+release/

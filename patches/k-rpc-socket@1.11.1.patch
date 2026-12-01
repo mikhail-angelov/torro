@@ -1,0 +1,38 @@
+diff --git a/index.js b/index.js
+index 825865e43fee2c83548c5693e74774625314f146..27d9a00c5d4ca75eb51dbf656e775e0cc6f6e3a9 100644
+--- a/index.js
++++ b/index.js
+@@ -23,6 +23,7 @@ function RPC (opts) {
+   this.inflight = 0
+   this.destroyed = false
+   this.isIP = opts.isIP || isIP
++  this.allowAddress = opts.allowAddress
+   this.socket = opts.socket || dgram.createSocket('udp4')
+   this.socket.on('message', onmessage)
+   this.socket.on('error', onerror)
+@@ -140,8 +141,13 @@ RPC.prototype.error = function (peer, req, error, cb) {
+ }
+ 
+ RPC.prototype.send = function (peer, message, cb) {
++  var address = peer.address || peer.host
++  if (this.allowAddress && !this.allowAddress(address)) {
++    if (cb) cb(new Error('DHT address is not public'))
++    return
++  }
+   var buf = bencode.encode(message)
+-  this.socket.send(buf, 0, buf.length, peer.port, peer.address || peer.host, cb || noop)
++  this.socket.send(buf, 0, buf.length, peer.port, address, cb || noop)
+ }
+ 
+ // bind([port], [address], [callback])
+@@ -160,6 +166,10 @@ RPC.prototype.destroy = function (cb) {
+ RPC.prototype.query = function (peer, query, cb) {
+   if (!cb) cb = noop
+   if (!this.isIP(peer.host)) return this._resolveAndQuery(peer, query, cb)
++  if (this.allowAddress && !this.allowAddress(peer.host)) {
++    process.nextTick(cb, new Error('DHT address is not public'))
++    return
++  }
+ 
+   var message = {
+     t: Buffer.allocUnsafe(2),

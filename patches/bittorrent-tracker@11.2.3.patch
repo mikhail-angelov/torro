@@ -1,0 +1,88 @@
+diff --git a/client.js b/client.js
+index c37345f17521d0f6e3aea4165d1ef16b052d5def..b660ef261a84b18467ef83597c6272a759b06343 100644
+--- a/client.js
++++ b/client.js
+@@ -59,6 +59,8 @@ class Client extends EventEmitter {
+     this._rtcConfig = opts.rtcConfig
+     this._userAgent = opts.userAgent
+     this._proxyOpts = opts.proxyOpts
++    this._fetchTracker = opts.fetchTracker
++    this._resolveTrackerHost = opts.resolveTrackerHost
+ 
+     // Support lazy 'wrtc' module initialization
+     // See: https://github.com/webtorrent/webtorrent-hybrid/issues/46
+diff --git a/lib/client/http-tracker.js b/lib/client/http-tracker.js
+index 43464e8eb2690965031e9899ea26668280f2753d..bb3aae50902a696aaa8495594f3cacbf7fb81061 100644
+--- a/lib/client/http-tracker.js
++++ b/lib/client/http-tracker.js
+@@ -131,20 +131,20 @@ class HTTPTracker extends Tracker {
+     }
+ 
+     const cleanup = () => {
+-      if (!controller.signal.aborted) {
+-        arrayRemove(this.cleanupFns, this.cleanupFns.indexOf(cleanup))
+-        controller.abort()
+-        controller = null
+-      }
++      const index = this.cleanupFns.indexOf(cleanup)
++      if (index !== -1) arrayRemove(this.cleanupFns, index)
++      controller.abort()
+       if (this.maybeDestroyCleanup) this.maybeDestroyCleanup()
+     }
+ 
+     this.cleanupFns.push(cleanup)
+ 
+     let res
+-    let controller = abortTimeout(common.REQUEST_TIMEOUT)
++    let data
++    const controller = abortTimeout(common.REQUEST_TIMEOUT)
+     try {
+-      res = await fetch(parsedUrl.toString(), {
++      const fetchTracker = this.client._fetchTracker || fetch
++      res = await fetchTracker(parsedUrl.toString(), {
+         agent,
+         signal: controller.signal,
+         dispatcher: agent,
+@@ -152,11 +152,12 @@ class HTTPTracker extends Tracker {
+           'user-agent': this.client._userAgent || ''
+         }
+       })
+-      if (res.body.on) res.body.on('error', cb)
++      data = new Uint8Array(await res.arrayBuffer())
+     } catch (err) {
+-      if (err) return cb(err)
++      cleanup()
++      if (!this.destroyed) cb(err)
++      return
+     }
+-    let data = new Uint8Array(await res.arrayBuffer())
+     cleanup()
+     if (this.destroyed) return
+ 
+diff --git a/lib/client/udp-tracker.js b/lib/client/udp-tracker.js
+index b4ac4bdba32361fac8a23622a09515057a93bc50..ab8424405296ae2ef893bbb9f1163cc4f72e0cdb 100644
+--- a/lib/client/udp-tracker.js
++++ b/lib/client/udp-tracker.js
+@@ -75,12 +75,21 @@ class UDPTracker extends Tracker {
+     }
+   }
+ 
+-  _request (opts) {
++  async _request (opts) {
+     const self = this
+     if (!opts) opts = {}
+ 
+     let { hostname, port } = common.parseUrl(this.announceUrl)
+     if (port === '') port = 80
++    if (this.client._resolveTrackerHost) {
++      try {
++        hostname = await this.client._resolveTrackerHost(hostname, 4)
++      } catch (err) {
++        if (!this.destroyed && opts.event !== 'stopped') this.client.emit('warning', err)
++        return
++      }
++      if (this.destroyed && opts.event !== 'stopped') return
++    }
+ 
+     let timeout
+     // Socket used to connect to the socks server to create a relay, null if socks is disabled

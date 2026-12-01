@@ -20,11 +20,13 @@ declare class PipeSocket {
 
 interface App {
   paths(): Promise<{ executables: string | null }>
+  dialog: { confirm(message: string, options: { detail: string; ok: string; cancel: string }): Promise<boolean> }
 }
 
 let engine: Promise<Engine> | undefined
 const initialSources: string[] = []
 const openErrors: string[] = []
+let confirmingMagnet = false
 
 async function reply<T>(stream: ReadableStream<Uint8Array>): Promise<{ error?: string; result: T }> {
   const reader = stream.getReader()
@@ -129,8 +131,18 @@ export function onOpenFiles(paths: string[]) {
   return openSources(paths.filter(path => path.toLowerCase().endsWith('.torrent')))
 }
 
-export function onOpenUrl(url: string) {
-  if (/^magnet:/i.test(url)) return openSources([url])
+export async function onOpenUrl(url: string, app: App) {
+  if (!/^magnet:/i.test(url) || url.length > 16384 || confirmingMagnet) return
+  confirmingMagnet = true
+  try {
+    const confirmed = await app.dialog.confirm('Add this magnet link to Torro?', {
+      detail: 'Torro will connect to the BitTorrent network to download and share this torrent.',
+      ok: 'Add torrent', cancel: 'Cancel',
+    })
+    if (confirmed) await openSources([url])
+  } finally {
+    confirmingMagnet = false
+  }
 }
 
 export async function onQuit() {

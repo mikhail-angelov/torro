@@ -2,86 +2,95 @@ name: CI and releases
 
 on:
   push:
+    branches: ['**']
+    tags: ['v[0-9]*']
   pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   check:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        include:
+          - runner: ubuntu-24.04
+            sdk: linux-x86_64
+            checksum: a984de4e23f3d2378c094dc65d30b5026819b66fbd62102421db284b73d910eb
+          - runner: ubuntu-24.04-arm
+            sdk: linux-arm64
+            checksum: fa7ed5cd8a35929dee1bed2e686703b2373330e7bad66ba7cba7f422aed6ef87
+          - runner: macos-15
+            sdk: macos-arm64
+            checksum: 37339ce24460466f492f6e959bbf5ee4231ca843a19dd73fccb1aa3be972348f
+          - runner: macos-15-intel
+            sdk: macos-x86_64
+            checksum: eb1dc576539e508f371b1923bf71d8d849b8fa65485565830d70f18c6eee48c0
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.2
+          bun-version: 1.4.5
+      - if: github.ref_type == 'tag'
+        name: Check release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(bun -p 'require("./tinyjs.json").version')
+          package_version=$(bun -p 'require("./package.json").version')
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$GITHUB_REF_NAME" != "v$version" || "$version" != "$package_version" ]]; then
+            echo "::error::Release tag, tinyjs.json and package.json versions must match."
+            exit 1
+          fi
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
       - name: Install Tiny.js 0.67.0
         shell: bash
+        env:
+          TINYJS_SDK: ${{ matrix.sdk }}
+          TINYJS_SHA256: ${{ matrix.checksum }}
         run: |
           set -euo pipefail
-          case "$RUNNER_OS" in
-            macOS) os=macos ;;
-            Linux) os=linux ;;
-          esac
-          archive="tinyjs-$os-$(uname -m | sed 's/aarch64/arm64/').tar.gz"
-          base="https://github.com/tarwin/tinyjsapp/releases/download/v0.67.0"
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "$base/$archive"
-          curl -fsSLO "$base/checksums.txt"
-          awk -v file="$archive" '$2 == file { print }' checksums.txt | shasum -a 256 -c
-          mkdir tinyjs-sdk
-          tar -xzf "$archive" -C tinyjs-sdk
-          tinyjs=$(find "$RUNNER_TEMP/tinyjs-sdk" -type f -name tinyjs -print -quit)
-          test -n "$tinyjs"
-          dirname "$tinyjs" >> "$GITHUB_PATH"
+          archive="tinyjs-$TINYJS_SDK.tar.gz"
+          sdk_dir="$RUNNER_TEMP/tinyjs-sdk"
+          mkdir "$sdk_dir"
+          cd "$sdk_dir"
+          curl --retry 3 -fsSLo "$archive" "https://github.com/tarwin/tinyjsapp/releases/download/v0.67.0/$archive"
+          printf '%s  %s\n' "$TINYJS_SHA256" "$archive" | shasum -a 256 -c
+          tar -xzf "$archive"
+          test -x "$sdk_dir/tinyjs/tinyjs"
+          echo "$sdk_dir/tinyjs" >> "$GITHUB_PATH"
       - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run lint
       - run: bun run check
       - run: bun run test
       - run: bun run build
-      - if: runner.os == 'macOS'
-        run: codesign --verify --deep --strict dist/Torro.app
-      - if: startsWith(github.ref, 'refs/tags/v')
-        name: Package release files
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "$(uname -m)" in
-            arm64|aarch64) arch=arm64 ;;
-            x86_64) arch=amd64 ;;
-          esac
-          mkdir -p release
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            ditto -c -k --sequesterRsrc --keepParent dist/Torro.app "release/Torro-darwin-$arch.zip"
-          else
-            package="torro-linux-$arch"
-            mkdir "$RUNNER_TEMP/$package"
-            cp -R dist/. "$RUNNER_TEMP/$package/"
-            cp LICENSE "$RUNNER_TEMP/$package/"
-            tar -czf "release/$package.tar.gz" -C "$RUNNER_TEMP" "$package"
-          fi
-      - if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
+      - run: bun run package
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.runner }}
           path: release/
           if-no-files-found: error
+          compression-level: 0
 
   release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: check
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           path: release
@@ -93,12 +102,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sha256sum -- *.tar.gz *.zip > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" *.tar.gz *.zip SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          assets=(Torro-darwin-arm64.zip Torro-darwin-amd64.zip torro-linux-arm64.tar.gz torro-linux-amd64.tar.gz)
+          release_args=(--repo "$GITHUB_REPOSITORY")
+          tag="$GITHUB_REF_NAME"
+          for asset in "${assets[@]}"; do
+            test -s "$asset"
+          done
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          assets+=(SHA256SUMS)
+
+          draft=$(gh release view "$tag" "${release_args[@]}" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "$draft" == false ]]; then
+            published=$(gh release view "$tag" "${release_args[@]}" --json assets --jq '.assets[].name')
+            for asset in "${assets[@]}"; do
+              grep -Fxq "$asset" <<< "$published"
+            done
+            exit 0
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release upload "$tag" "${assets[@]}" "${release_args[@]}" --clobber
+          else
+            if [[ "$tag" == *-* ]]; then release_args+=(--prerelease); fi
+            gh release create "$tag" "${assets[@]}" "${release_args[@]}" --draft --verify-tag --generate-notes
+          fi
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
 
   publish-homebrew:
+    if: "!contains(github.ref_name, '-')"
     needs: release
+    concurrency:
+      group: publish-homebrew
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
       - name: Check Homebrew tap credentials
@@ -109,7 +144,7 @@ jobs:
             echo "::error::Set HOMEBREW_TAP_TOKEN to publish the Torro cask to mikhail-angelov/homebrew-tap."
             exit 1
           fi
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: mikhail-angelov/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
@@ -120,6 +155,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest" != "$GITHUB_REF_NAME" ]]; then
+            echo "Skipping cask update for $GITHUB_REF_NAME. The latest release is $latest."
+            exit 0
+          fi
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --pattern SHA256SUMS --dir "$RUNNER_TEMP"
           version=${GITHUB_REF_NAME#v}

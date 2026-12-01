@@ -6,6 +6,8 @@ import { message, type Command, type Commands } from '../shared/types'
 import { cli, socketPath } from './cli'
 import { Session } from './session'
 
+declare const TORRO_LOCAL_TEST_NETWORK: boolean
+
 type Request = { [K in Command]: { command: K; input: Commands[K]['input'] } }[Command]
 
 function ownSession(directory: string) {
@@ -82,7 +84,7 @@ async function engine(directory: string) {
   process.once('SIGTERM', finish)
   try {
     rmSync(path, { force: true })
-    session = new Session(directory, process.env.TORRO_DISABLE_DHT === '1' ? { dht: false } : {})
+    session = new Session(directory, TORRO_LOCAL_TEST_NETWORK)
     await session.restore()
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)

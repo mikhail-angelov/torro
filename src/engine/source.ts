@@ -5,6 +5,10 @@ import bencode from 'bencode'
 import parseTorrent from 'parse-torrent'
 
 const maxMetadata = 16 * 1024 * 1024
+const maxPieceBytes = 32 * 1024 * 1024
+const maxPieces = 200000
+const maxFiles = 20000
+const maxTrackers = 32
 type Metadata = Awaited<ReturnType<typeof parseTorrent>>
 
 export interface Source {
@@ -25,6 +29,7 @@ export async function readSource(value: string): Promise<Source> {
     // Metadata must arrive through the peer wire so file paths can be checked.
     delete input.xs
     delete input.urlList
+    input.announce = input.announce.slice(0, maxTrackers)
     return { id: input.infoHash, name: input.name || input.infoHash, input, magnet }
   }
   if (!isAbsolute(source) || !source.toLowerCase().endsWith('.torrent')) {
@@ -42,6 +47,7 @@ export async function readMetadata(bytes: Uint8Array): Promise<Source> {
   const { info, start, end } = rawInfo(bytes)
   validateInfo(info)
   const input = await parseTorrent(bytes)
+  input.announce = input.announce.slice(0, maxTrackers)
   const infoBuffer = bytes.subarray(start, end)
   const infoHashBuffer = createHash('sha1').update(infoBuffer).digest()
   const infoHash = infoHashBuffer.toString('hex')
@@ -56,7 +62,8 @@ function rawInfo(bytes: Uint8Array) {
   let position = 1
   const decode = bencode.decode as typeof bencode.decode & { position: number }
 
-  while (position < bytes.length && bytes[position] !== 101) {
+  for (let keys = 0; position < bytes.length && bytes[position] !== 101; keys++) {
+    if (keys === 64) throw new Error('The torrent has too many metadata fields.')
     const key = decode(bytes, position, bytes.length)
     position += decode.position
     const start = position
@@ -73,21 +80,23 @@ function rawInfo(bytes: Uint8Array) {
 }
 
 export function validateInfo(info: Record<string, unknown>) {
-  if (!(info.pieces instanceof Uint8Array) || !info.pieces.length || info.pieces.length % 20 !== 0) {
+  if (!info || !(info.pieces instanceof Uint8Array) || !info.pieces.length || info.pieces.length % 20 !== 0) {
     throw new Error('Valid BitTorrent v1 piece hashes are required.')
   }
+  if (info.pieces.length / 20 > maxPieces) throw new Error('The torrent has too many pieces.')
   const decoder = new TextDecoder('utf-8', { fatal: true })
   const pathPart = (value: unknown) => {
     if (!(value instanceof Uint8Array)) throw new Error('Invalid path in torrent metadata.')
     const part = decoder.decode(value)
-    if (!part || part === '.' || part === '..' || /[\\/:*?"<>|\x00-\x1f]/.test(part)) {
+    // oxlint-disable-next-line no-control-regex -- Torrent paths must reject C0 control characters.
+    if (!part || value.length > 255 || part === '.' || part === '..' || /[\\/:*?"<>|\x00-\x1f]/.test(part)) {
       throw new Error('Unsafe path in torrent metadata.')
     }
     return part
   }
   pathPart(info['name.utf-8'] ?? info.name)
   const files = info.files ?? [{ length: info.length }]
-  if (!Array.isArray(files) || !files.length) throw new Error('Invalid torrent file list.')
+  if (!Array.isArray(files) || !files.length || files.length > maxFiles) throw new Error('Invalid torrent file list or too many files.')
   let total = 0
   const paths = new Set<string>()
   for (const file of files) {
@@ -95,7 +104,7 @@ export function validateInfo(info: Record<string, unknown>) {
     total += file.length
     if (info.files) {
       const parts = file['path.utf-8'] ?? file.path
-      if (!Array.isArray(parts) || !parts.length) throw new Error('Invalid path in torrent metadata.')
+      if (!Array.isArray(parts) || !parts.length || parts.length > 40) throw new Error('Invalid path in torrent metadata.')
       const path = parts.map(pathPart).join('/').normalize('NFC').toLowerCase()
       if (paths.has(path)) throw new Error('Conflicting paths in torrent metadata.')
       paths.add(path)
@@ -109,7 +118,7 @@ export function validateInfo(info: Record<string, unknown>) {
     }
   }
   const pieceSize = info['piece length']
-  if (typeof pieceSize !== 'number' || !Number.isSafeInteger(pieceSize) || pieceSize < 1 ||
+  if (typeof pieceSize !== 'number' || !Number.isSafeInteger(pieceSize) || pieceSize < 1 || pieceSize > maxPieceBytes ||
       !Number.isSafeInteger(total) || Math.ceil(total / pieceSize) !== info.pieces.length / 20) {
     throw new Error('Invalid torrent size or piece count.')
   }

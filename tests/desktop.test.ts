@@ -9,7 +9,9 @@ import Wire from 'bittorrent-protocol'
 import utMetadata from 'ut_metadata'
 import type { Command, Commands, TorrentRow } from '../src/shared/types'
 import { connect, request, socketPath } from '../src/engine/cli'
-import { readMetadata, readSource } from '../src/engine/source'
+import { isAllowedAddress, torrentNetwork } from '../src/engine/network'
+import { onOpenUrl } from '../src/backend/main'
+import { readMetadata, readSource, validateInfo } from '../src/engine/source'
 
 const pieceLength = 16384
 const hash = (data: Uint8Array) => createHash('sha1').update(data).digest()
@@ -42,9 +44,8 @@ async function until<T>(check: () => Promise<T | undefined>, description: string
 }
 
 function startEngine(directory: string) {
-  const child = Bun.spawn([resolve('executables/torro-engine'), '--engine', directory], {
+  const child = Bun.spawn([resolve('build/torro-engine-test'), '--engine', directory], {
     stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
-    env: { ...process.env, TORRO_DISABLE_DHT: '1' },
   })
   const ready = (async () => {
     const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader()
@@ -78,6 +79,27 @@ function startEngine(directory: string) {
   }
 }
 
+test('network policy allows public destinations and rejects non-public addresses', async () => {
+  for (const address of ['127.0.0.1', '10.0.0.1', '100.64.0.1', '169.254.1.1', '::1', '::ffff:10.0.0.1', 'fd00::1', 'fe80::1']) {
+    expect(isAllowedAddress(address)).toBe(false)
+  }
+  expect(isAllowedAddress('8.8.8.8')).toBe(true)
+  expect(isAllowedAddress('2001:4860:4860::8888')).toBe(true)
+  await expect(torrentNetwork().resolveTrackerHost('127.0.0.1', 4)).rejects.toThrow('public Internet')
+})
+
+test('external magnet links ask for approval and honor cancellation', async () => {
+  let confirmations = 0
+  const app = {
+    paths: async () => ({ executables: null }),
+    dialog: { confirm: async () => { confirmations++; return false } },
+  }
+  await onOpenUrl('https://example.com/', app)
+  expect(confirmations).toBe(0)
+  await onOpenUrl('magnet:?xt=urn:btih:' + '0'.repeat(40), app)
+  expect(confirmations).toBe(1)
+})
+
 test('metadata uses raw info bytes and rejects v2-only and unsafe paths', async () => {
   // Intentionally place length before name but private before pieces.
   const info = Buffer.concat([Buffer.from('d6:lengthi1e4:name1:a12:piece lengthi1e7:privatei1e6:pieces20:'), hash(Buffer.from('a')), Buffer.from('e')])
@@ -87,6 +109,8 @@ test('metadata uses raw info bytes and rejects v2-only and unsafe paths', async 
   await expect(readSource('magnet:?xt=urn:btmh:1220abcd')).rejects.toThrow('BitTorrent v1')
   const unsafe = bencode.encode({ info: { name: '..', length: 1, 'piece length': 1, pieces: hash(Buffer.from('a')) } })
   await expect(readMetadata(unsafe)).rejects.toThrow('Unsafe path')
+  expect(() => validateInfo({ name: Buffer.from('alice'), length: 1, 'piece length': 64 * 1024 * 1024, pieces: hash(Buffer.from('a')) }))
+    .toThrow('Invalid torrent size or piece count')
 })
 
 test('two TCP peers, tracker statistics, restart, folder recovery and pause', async () => {
@@ -117,7 +141,14 @@ test('two TCP peers, tracker statistics, restart, folder recovery and pause', as
       callback(null, data.subarray(start, start + length))
     })
   }))
-  const tracker = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch() {
+  let followedRedirect = false
+  let trackerHost: string | null = null
+  const tracker = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+    if (new URL(request.url).pathname === '/start') {
+      return new Response(null, { status: 302, headers: { Location: '/announce' } })
+    }
+    followedRedirect = true
+    trackerHost = request.headers.get('Host')
     const compact = Buffer.alloc(12)
     for (const [i, peer] of peers.entries()) {
       compact.set([127, 0, 0, 1], i * 6)
@@ -128,7 +159,7 @@ test('two TCP peers, tracker statistics, restart, folder recovery and pause', as
   let engine: ReturnType<typeof startEngine> | undefined
   try {
     await Promise.all(peers.map(peer => new Promise<void>(resolve => peer.listen(0, '127.0.0.1', resolve))))
-    const announce = 'http://127.0.0.1:' + tracker.port + '/announce'
+    const announce = 'http://localhost:' + tracker.port + '/start'
     project = makeTorrent(data, announce)
     const origin = join(dir, 'data')
     const state = join(dir, '.torro')
@@ -145,14 +176,22 @@ test('two TCP peers, tracker statistics, restart, folder recovery and pause', as
     await engine.call('settings', { folder: origin })
     expect(await engine.call('add', { source: magnet })).toEqual({ id: project.id, duplicate: false })
     const partial = await current(row => row.progress === 1 / 3 && row.seeds === 2 && row.peers === 2, 'magnet metadata, one piece and tracker data')
+    expect(partial.dataPath).toBe(join(origin, 'alice'))
+    expect(followedRedirect).toBe(true)
+    expect(trackerHost).toBe('localhost:' + tracker.port)
     expect(partial.leeches).toBe(0)
     expect(partial.peers).toBeGreaterThanOrEqual(1)
     expect(await engine.call('add', { source: file, folder: duplicateFolder })).toEqual({ id: project.id, duplicate: true })
-    const command = Bun.spawn([resolve('executables/torro-engine'), 'Алиса [fixture].torrent'], {
+    const differentData = Buffer.from(data)
+    differentData[0] ^= 1
+    const conflict = join(dir, 'conflict.torrent')
+    await writeFile(conflict, makeTorrent(differentData, announce).bytes)
+    await expect(engine.call('add', { source: conflict })).rejects.toThrow('Another torrent already uses this path')
+    const command = Bun.spawn([resolve('build/torro-engine-test'), 'Алиса [fixture].torrent'], {
       cwd: dir, env: { ...process.env, HOME: dir }, stdout: 'pipe', stderr: 'pipe',
     })
     expect(await command.exited).toBe(0)
-    const invalid = Bun.spawn([resolve('executables/torro-engine'), 'invalid.torrent'], {
+    const invalid = Bun.spawn([resolve('build/torro-engine-test'), 'invalid.torrent'], {
       cwd: dir, env: { ...process.env, HOME: dir }, stdout: 'pipe', stderr: 'pipe',
     })
     expect(await invalid.exited).toBe(1)
@@ -164,12 +203,27 @@ test('two TCP peers, tracker statistics, restart, folder recovery and pause', as
     await engine.call('shutdown', null)
     expect(await engine.exited).toBe(0)
 
+    const priorStore = join(origin, project.id)
+    const priorData = join(priorStore, 'alice')
+    await mkdir(priorStore)
+    await rename(join(origin, 'alice'), priorData)
+    const stateFile = join(state, 'desktop-session.json')
+    const oldState = JSON.parse(await readFile(stateFile, 'utf8'))
+    oldState.torrents[0].dataPath = priorData
+    await writeFile(stateFile, JSON.stringify(oldState))
+    engine = startEngine(state)
+    await current(row => row.status === 'Paused' && row.dataPath === join(origin, 'alice') &&
+      row.progress === 1 / 3, 'migration of partial data from the old layout')
+    await expect(readFile(join(priorData, 'part-one.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+    await engine.call('shutdown', null)
+    expect(await engine.exited).toBe(0)
+
     await rename(origin, join(dir, 'unavailable'))
     engine = startEngine(state)
     const failed = await current(row => row.status === 'Error', 'missing folder')
     expect(failed.paused).toBe(true)
-    await mkdir(join(recovered, project.id, 'alice'), { recursive: true })
-    await writeFile(join(recovered, project.id, 'alice', 'part-one.txt'), data.subarray(0, pieceLength))
+    await mkdir(join(recovered, 'alice'))
+    await writeFile(join(recovered, 'alice', 'part-one.txt'), data.subarray(0, pieceLength))
     await engine.call('recover', { id: project.id, folder: recovered })
     const paused = await current(row => row.status === 'Paused' && row.progress === 1 / 3, 'local verification while paused')
     expect(paused.folder).toBe(recovered)
@@ -180,7 +234,7 @@ test('two TCP peers, tracker statistics, restart, folder recovery and pause', as
     await engine.call('pause', { id: project.id, paused: false })
     const done = await current(row => row.status === 'Seeding', 'remaining pieces and seeding')
     expect(done.progress).toBe(1)
-    expect(done.dataPath).toBe(join(recovered, project.id, 'alice'))
+    expect(done.dataPath).toBe(join(recovered, 'alice'))
     expect(requests[0].size).toBe(0)
     expect(requests[1]).toEqual(new Set([1, 2]))
     const first = join(done.dataPath, 'part-one.txt')

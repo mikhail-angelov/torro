@@ -11,5 +11,5 @@
     "jsxImportSource": "preact",
     "types": ["bun"]
   },
-  "include": ["src"]
+  "include": ["src", "scripts"]
 }

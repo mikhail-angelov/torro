@@ -1,9 +1,11 @@
 import { constants, accessSync, appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, sep } from 'node:path'
-import WebTorrent, { type Torrent, type TorrentOptions, type Options } from 'webtorrent'
+import { basename, isAbsolute, join, sep } from 'node:path'
+import WebTorrent, { type Torrent, type TorrentOptions } from 'webtorrent'
 import { message, type Snapshot, type TorrentRow } from '../shared/types'
 import { readMetadata, readSource, validateInfo, type Source } from './source'
+import { torrentNetwork } from './network'
+import { moveDownload, pathInfo, pathsOverlap, removeEmptyFolder } from './storage'
 
 interface SavedTorrent {
   id: string
@@ -73,14 +75,6 @@ function checkedPath(root: string, file: string) {
   }
 }
 
-function torrentFolder(folder: string, id: string, create = false) {
-  const root = folderPath(folder)
-  const target = join(root, id)
-  if (create) mkdirSync(target, { recursive: true })
-  if (!lstatSync(target).isDirectory()) throw new Error('The saved torrent folder must be a directory.')
-  return target
-}
-
 function verifiedProgress(torrent: RunningTorrent) {
   if (!torrent.ready || !torrent.bitfield || !torrent.length) return null
   let bytes = 0
@@ -102,7 +96,7 @@ export class Session {
   #folder = this.#initialFolder
   #closing = false
 
-  constructor(directory: string, options: Options = {}) {
+  constructor(directory: string, localTestNetwork = false) {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
     this.#statePath = join(directory, 'desktop-session.json')
     this.#logPath = join(directory, 'desktop.log')
@@ -115,7 +109,14 @@ export class Session {
         throw new Error('Could not read the desktop session: ' + message(error))
       }
     }
-    this.client = new WebTorrent({ natUpnp: false, natPmp: false, lsd: false, ...options })
+    const network = torrentNetwork(localTestNetwork)
+    const options = {
+      natUpnp: false, natPmp: false, lsd: false, webSeeds: false,
+      allowPeerAddress: network.allowAddress,
+      tracker: { fetchTracker: network.fetchTracker, resolveTrackerHost: network.resolveTrackerHost },
+      dht: localTestNetwork ? false : { allowAddress: network.allowAddress },
+    }
+    this.client = new WebTorrent(options)
     this.client.on('error', error => this.notice(message(error)))
     this.log('Session started')
   }
@@ -198,10 +199,10 @@ export class Session {
     const entry = this.#get(id)
     const root = folderPath(folder)
     const source = await this.#source(entry)
-    this.#checkFiles(source, torrentFolder(root, id, true))
+    const dataPath = this.#prepareData(entry, source, root, true)
     await this.#stop(entry)
     const previous = entry.saved
-    entry.saved = { ...previous, folder: root, dataPath: root, progress: null }
+    entry.saved = { ...previous, folder: root, dataPath, progress: null }
     try {
       this.#save()
     } catch (error) {
@@ -265,23 +266,63 @@ export class Session {
     return source
   }
 
-  #checkFiles(source: Source, folder: string) {
-    if (!source.input.files?.length) return folder
-    for (const file of source.input.files) checkedPath(folder, file.path)
-    return join(folder, source.input.info?.files ? source.name : source.input.files[0].path)
+  #prepareData(entry: Entry, source: Source, root: string, reuse = false) {
+    const files = source.input.files
+    if (!files?.length) return root
+
+    for (const file of files) checkedPath(root, file.path)
+    const directory = Boolean(source.input.info?.files)
+    const target = join(root, directory ? source.name : files[0].path)
+    for (const other of this.#entries.values()) {
+      const { dataPath, folder } = other.saved
+      if (other !== entry && dataPath !== folder && pathsOverlap(target, dataPath)) {
+        throw new Error('Another torrent already uses this path. Choose a different download folder.')
+      }
+    }
+
+    const saved = entry.saved.dataPath
+    const legacyFolder = join(root, entry.saved.id)
+    const legacyPath = join(legacyFolder, basename(target))
+    const migrating = !reuse && saved === legacyPath
+    if (migrating) {
+      const previousFolder = pathInfo(legacyFolder)
+      if (previousFolder && !previousFolder.isDirectory()) throw new Error('The previous download folder is unsafe.')
+      for (const file of files) checkedPath(legacyFolder, file.path)
+      if (moveDownload(legacyPath, target)) {
+        removeEmptyFolder(legacyFolder)
+        this.log('Moved download out of its hash directory: ' + entry.saved.id)
+        return target
+      }
+    }
+
+    const existing = pathInfo(target)
+    if (existing && saved !== target && !reuse) {
+      throw new Error('The destination already exists. Choose a different download folder.')
+    }
+    if (!existing && !reuse && ((directory && saved === target) ||
+        ((saved === target || migrating) && (entry.saved.progress ?? 0) > 0))) {
+      throw new Error('The saved torrent data is missing. Choose a download folder.')
+    }
+    if (directory && !existing) mkdirSync(target)
+    return target
   }
 
-  async #start(entry: Entry, provided?: Source, create = false) {
+  async #start(entry: Entry, provided?: Source, adding = false) {
     const source = provided ?? await this.#source(entry)
-    const root = torrentFolder(entry.saved.folder, entry.saved.id, create)
-    entry.saved.dataPath = this.#checkFiles(source, root)
+    const root = folderPath(entry.saved.folder)
+    const dataPath = this.#prepareData(entry, source, root)
+    if (entry.saved.dataPath !== dataPath) {
+      entry.saved.dataPath = dataPath
+      if (!adding) this.#save()
+    }
     if (entry.saved.paused && !source.metadata) return
     const input = entry.saved.paused
       ? { ...source.input, announce: [], private: true, urlList: [] }
       : source.input
     let torrent: RunningTorrent
     let listeningForTracker = false
-    const options: TorrentOptions = {
+    const options: TorrentOptions & { validateMetadata: typeof validateInfo } = {
+      validateMetadata: validateInfo,
       path: root,
       paused: entry.saved.paused,
       deselect: entry.saved.paused,
@@ -317,10 +358,9 @@ export class Session {
     })
     torrent.on('metadata', () => {
       try {
-        validateInfo(torrent.info)
         // WebTorrent emits metadata before verifying or writing any pieces.
         const parsed = { ...source, name: torrent.name, input: { ...source.input, info: torrent.info, files: torrent.files.map(({ name, path, length, offset }) => ({ name, path, length, offset })) } }
-        entry.saved.dataPath = this.#checkFiles(parsed, root)
+        entry.saved.dataPath = this.#prepareData(entry, parsed, root)
         entry.saved.name = torrent.name
         if (!entry.saved.metadata && torrent.torrentFile) {
           entry.saved.metadata = Buffer.from(torrent.torrentFile).toString('base64')

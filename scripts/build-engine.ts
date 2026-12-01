@@ -1,8 +1,19 @@
+import { mkdirSync } from 'node:fs'
+
+if (!Bun.semver.satisfies(Bun.version, '>=1.4.5')) {
+  throw new Error('Bun 1.4.5 or newer is required to build the Torro engine.')
+}
+
+const localTestNetwork = process.argv.includes('--local-test-network')
+const outfile = localTestNetwork ? 'build/torro-engine-test' : 'executables/torro-engine'
+mkdirSync(localTestNetwork ? 'build' : 'executables', { recursive: true })
+
 await Bun.build({
+  define: { TORRO_LOCAL_TEST_NETWORK: String(localTestNetwork) },
   entrypoints: ['src/engine/main.ts'],
   target: 'bun',
   compile: {
-    outfile: 'executables/torro-engine',
+    outfile,
     autoloadDotenv: false,
     autoloadBunfig: false,
   },

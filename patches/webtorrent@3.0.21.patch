@@ -1,0 +1,50 @@
+diff --git a/index.js b/index.js
+index 8d3d1561eadcab7d8dc8ddffc71cf8342660bff9..df635f6c16a90281ba23e905ad3fbeb9b9471016 100644
+--- a/index.js
++++ b/index.js
+@@ -82,6 +82,7 @@ export default class WebTorrent extends EventEmitter {
+     this.natPmp = opts.natPmp ?? true
+     this.torrents = []
+     this.maxConns = Number(opts.maxConns) || 55
++    this._allowPeerAddress = opts.allowPeerAddress
+     this.utp = WebTorrent.UTP_SUPPORT && opts.utp !== false
+     this.seedOutgoingConnections = opts.seedOutgoingConnections ?? true
+ 
+diff --git a/lib/torrent.js b/lib/torrent.js
+index 771a87fa5004f5ff82e9b5c3d9d8b0d70e110dbf..a8ae30526f960ef876634ad8d6b12e41deb6a57a 100644
+--- a/lib/torrent.js
++++ b/lib/torrent.js
+@@ -136,6 +136,7 @@ export default class Torrent extends EventEmitter {
+     this.alwaysChokeSeeders = opts.alwaysChokeSeeders ?? true
+ 
+     this._getAnnounceOpts = opts.getAnnounceOpts
++    this._validateMetadata = opts.validateMetadata
+ 
+     // if defined, `opts.private` overrides default privacy of torrent
+     if (typeof opts.private === 'boolean') this.private = opts.private
+@@ -571,6 +572,12 @@ export default class Torrent extends EventEmitter {
+       }
+     }
+ 
++    if (this.destroyed || this.metadata) return
++    try {
++      this._validateMetadata?.(parsedTorrent.info)
++    } catch (err) {
++      return this._destroy(err)
++    }
+     this._processParsedTorrent(parsedTorrent)
+     this.metadata = this.torrentFile
+ 
+@@ -1053,6 +1060,12 @@ export default class Torrent extends EventEmitter {
+       host = peer.remoteAddress
+     }
+ 
++    if (this.client._allowPeerAddress && !this.client._allowPeerAddress(host)) {
++      if (typeof peer !== 'string') peer.destroy()
++      this.emit('blockedPeer', peer)
++      return false
++    }
++
+     if (this.client.blocked && host && this.client.blocked.contains(host)) {
+       this._debug('ignoring peer: blocked %s', peer)
+       if (typeof peer !== 'string') peer.destroy()

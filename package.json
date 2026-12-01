@@ -4,15 +4,18 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "lint": "oxlint --deny correctness --max-warnings 0 src scripts tests",
     "check": "tsc --noEmit",
-    "test": "bun run build:engine && bun test",
+    "test": "bun scripts/build-engine.ts --local-test-network && bun test",
     "build:engine": "bun scripts/build-engine.ts",
     "build": "bun run build:engine && tinyjs build",
     "dev": "bun run build:frontend && bun run build:engine && tinyjs dev",
-    "build:frontend": "esbuild src/frontend/main.tsx --bundle --format=iife --outfile=build/frontend/app.js && cp src/frontend/index.html assets/icon.png build/frontend/"
+    "build:frontend": "esbuild src/frontend/main.tsx --bundle --format=iife --outfile=build/frontend/app.js && cp src/frontend/index.html assets/icon.png build/frontend/",
+    "package": "bun scripts/package-release.ts"
   },
   "dependencies": {
     "bencode": "4.0.1",
+    "ipaddr.js": "2.3.0",
     "parse-torrent": "11.0.24",
     "preact": "10.29.2",
     "webtorrent": "3.0.21"
@@ -24,7 +27,13 @@
     "@types/webtorrent": "3.0.0",
     "bittorrent-protocol": "5.0.9",
     "esbuild": "^0.28.0",
+    "oxlint": "1.96.0",
     "typescript": "^6.0.0",
     "ut_metadata": "5.0.1"
+  },
+  "patchedDependencies": {
+    "webtorrent@3.0.21": "patches/webtorrent@3.0.21.patch",
+    "bittorrent-tracker@11.2.3": "patches/bittorrent-tracker@11.2.3.patch",
+    "k-rpc-socket@1.11.1": "patches/k-rpc-socket@1.11.1.patch"
   }
 }
